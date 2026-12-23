@@ -13,18 +13,39 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: temp-ipa-upload
-      - name: Verify SHA-256 and upload to GitHub Release
+      - name: Verify SHA-256 and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           ls -lh cell-use-demo-unsigned.ipa SHA256SUMS
           sha256sum -c SHA256SUMS
-          gh release upload "v0.30.0-build76-unsigned" \
-            cell-use-demo-unsigned.ipa \
-            SHA256SUMS \
-            --clobber \
-            -R "$GITHUB_REPOSITORY"
+          NOTES=$(cat <<'NOTES_EOF'
+          Unsigned iOS IPA for **Skydive for iOS v0.30.0 (Build 76)**.
+
+          - **Source commit:** `10456012c84261a648005dc594c07bde4c5a5370` (unmodified `JuanQuenga/skydive-ios@main`)
+          - **Built on:** GitHub-hosted `xcode-27` ARM64 runner (`DTXcode 2710` / `iphoneos27.1`) via upstream `.github/workflows/validate.yml` (`bash Scripts/build-macos.sh`, all tests passed)
+          - **Verified contents:** `Mach-O 64-bit arm64` main executable (`com.raynan.celluse`), `GlideTunnel.appex` (`com.raynan.celluse.tunnel`), `SkydiveActivity.appex` (`com.raynan.celluse.activity`), `MinimumOSVersion 27.0`, clean unsigned archive (no `_CodeSignature` or `embedded.mobileprovision`).
+          - **SHA-256:** `c0f7a87f09b8ffb9ac33d2de23875b6f134c8e1a4d3328a63ff32c26b2de1f65`
+
+          ### Installing on your iPhone (iOS 27+)
+          This IPA is **unsigned** and must be signed before installing:
+          - **With paid Apple Developer team (embedded tunnel):** Sign with a team that supports the **Network Extensions** capability (Xcode / Sideloadly / AltStore / SideStore).
+          - **With free Apple account (Windows / Mac):** Sign with [Sideloadly](https://sideloadly.io/) and use the external LocalDevVPN tunnel per `Docs/setup.md`. Enable **Developer Mode** on your iPhone (iOS 27.0+) and complete developer image preparation & pairing.
+          NOTES_EOF
+          )
+          TAG="v0.30.0-build76-unsigned"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" cell-use-demo-unsigned.ipa SHA256SUMS --clobber -R "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --notes "$NOTES" -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" cell-use-demo-unsigned.ipa SHA256SUMS \
+              -R "$GITHUB_REPOSITORY" \
+              --target main \
+              --title "Skydive iOS v0.30.0 Build 76 (Unsigned IPA)" \
+              --notes "$NOTES" \
+              --prerelease
+          fi
       - name: Clean up temporary upload branch
         env:
           GH_TOKEN: ${{ github.token }}
