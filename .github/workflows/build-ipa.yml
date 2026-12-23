@@ -6,25 +6,49 @@ on:
 permissions:
   contents: read
 
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+
 jobs:
   build-ipa:
     runs-on: xcode-27
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Prepare build tools
         run: |
-          brew install xcodegen ripgrep
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          if ! command -v rg >/dev/null 2>&1; then
+            brew install ripgrep
+          fi
           if ! command -v rustup >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
             sh /tmp/rustup-init.sh -y --profile minimal --no-modify-path
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          xcodebuild -version
+          xcodegen --version
+          rg --version | head -n 1
+          command -v rustup && rustup --version
+          command -v cargo && cargo --version
       - name: Build unsigned iOS app and package IPA
         run: bash Scripts/build-macos.sh
+      - name: Generate checksums
+        if: always() && !cancelled()
+        run: |
+          if [ -f .build/cell-use-demo-unsigned.ipa ]; then
+            ls -lh .build/cell-use-demo-unsigned.ipa
+            (cd .build && shasum -a 256 cell-use-demo-unsigned.ipa > SHA256SUMS)
+            cat .build/SHA256SUMS
+          fi
       - name: Upload unsigned IPA artifact
         if: always() && !cancelled()
         uses: actions/upload-artifact@v4
         with:
           name: skydive-ios-unsigned-ipa
-          path: .build/cell-use-demo-unsigned.ipa
+          path: |
+            .build/cell-use-demo-unsigned.ipa
+            .build/SHA256SUMS
           if-no-files-found: error
