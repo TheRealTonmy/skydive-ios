@@ -1,0 +1,32 @@
+name: Upload Verified IPA to Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: temp-ipa-upload
+      - name: Verify SHA-256 and upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ls -lh cell-use-demo-unsigned.ipa SHA256SUMS
+          sha256sum -c SHA256SUMS
+          gh release upload "v0.30.0-build76-unsigned" \
+            cell-use-demo-unsigned.ipa \
+            SHA256SUMS \
+            --clobber \
+            -R "$GITHUB_REPOSITORY"
+      - name: Clean up temporary upload branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/temp-ipa-upload"
