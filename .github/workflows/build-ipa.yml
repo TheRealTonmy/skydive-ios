@@ -2,17 +2,31 @@ name: Build unsigned IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      attempt:
+        description: "Retry attempt number"
+        required: false
+        default: "1"
+        type: string
+      max_attempts:
+        description: "Maximum runner acquisition attempts"
+        required: false
+        default: "12"
+        type: string
 
 permissions:
   contents: read
 
 env:
   HOMEBREW_NO_AUTO_UPDATE: "1"
+  RELEASE_TAG: "v0.30.0-build76-unsigned"
 
 jobs:
   build-ipa:
     runs-on: xcode-27
     timeout-minutes: 60
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - name: Prepare build tools
@@ -35,13 +49,17 @@ jobs:
           command -v cargo && cargo --version
       - name: Build unsigned iOS app and package IPA
         run: bash Scripts/build-macos.sh
-      - name: Generate checksums
+      - name: Verify and checksum IPA
         if: always() && !cancelled()
         run: |
           if [ -f .build/cell-use-demo-unsigned.ipa ]; then
             ls -lh .build/cell-use-demo-unsigned.ipa
+            unzip -l .build/cell-use-demo-unsigned.ipa | grep -E "Payload/CellUseDemo\.app/(CellUseDemo|Info\.plist|PlugIns/)" | head -n 30 || true
             (cd .build && shasum -a 256 cell-use-demo-unsigned.ipa > SHA256SUMS)
             cat .build/SHA256SUMS
+          else
+            echo "IPA file was not produced." >&2
+            exit 1
           fi
       - name: Upload unsigned IPA artifact
         if: always() && !cancelled()
@@ -52,3 +70,82 @@ jobs:
             .build/cell-use-demo-unsigned.ipa
             .build/SHA256SUMS
           if-no-files-found: error
+
+  publish-release:
+    needs: build-ipa
+    if: ${{ always() && (needs.build-ipa.result == 'success' || needs.build-ipa.result == 'failure') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download artifact and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RESULT: ${{ needs.build-ipa.result }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if ! gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n skydive-ios-unsigned-ipa -D dist; then
+            echo "No IPA artifact was uploaded (build result: $BUILD_RESULT)."
+            exit 0
+          fi
+          ls -lh dist
+          (cd dist && sha256sum -c SHA256SUMS)
+          NOTES=$(cat <<EOF
+          Unsigned iOS build of Skydive for iOS (v0.30.0, Build 76) built from \`${GITHUB_SHA}\` via [workflow run #${GITHUB_RUN_ID}](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}).
+
+          Build job result: \`${BUILD_RESULT}\`.
+
+          > **Note:** This IPA is unsigned. Installing it on a physical iPhone (iOS 27 with Developer Mode enabled) requires signing with your Apple development team (with the Network Extensions capability for the embedded tunnel) or Sideloadly/external tunnel per upstream docs.
+          EOF
+          )
+          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/cell-use-demo-unsigned.ipa dist/SHA256SUMS --clobber -R "$GITHUB_REPOSITORY"
+            gh release edit "$RELEASE_TAG" --notes "$NOTES" -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$RELEASE_TAG" dist/cell-use-demo-unsigned.ipa dist/SHA256SUMS \
+              -R "$GITHUB_REPOSITORY" \
+              --title "Skydive iOS v0.30.0 Build 76 (unsigned IPA)" \
+              --notes "$NOTES" \
+              --prerelease
+          fi
+
+  retry-if-not-acquired:
+    needs: build-ipa
+    if: ${{ always() && needs.build-ipa.result == 'cancelled' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      - name: Retry when hosted runner was not acquired
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTEMPT: ${{ inputs.attempt || '1' }}
+          MAX_ATTEMPTS: ${{ inputs.max_attempts || '12' }}
+        run: |
+          set -euo pipefail
+          JOBS_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs")
+          JOB_ID=$(printf '%s' "$JOBS_JSON" | jq -r '[.jobs[] | select(.name == "build-ipa")][0].id // ""')
+          STEPS_LEN=$(printf '%s' "$JOBS_JSON" | jq -r '[.jobs[] | select(.name == "build-ipa")][0] | (.steps // []) | length')
+          echo "build-ipa job_id=$JOB_ID steps_len=$STEPS_LEN attempt=$ATTEMPT/$MAX_ATTEMPTS"
+          ANNOTATIONS=""
+          if [ -n "$JOB_ID" ]; then
+            ANNOTATIONS=$(gh api "repos/${GITHUB_REPOSITORY}/check-runs/${JOB_ID}/annotations" --jq '.[].message' 2>/dev/null || true)
+          fi
+          echo "Annotations: $ANNOTATIONS"
+          if [ "$STEPS_LEN" -eq 0 ] && printf '%s' "$ANNOTATIONS" | grep -qi "not acquired"; then
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+              NEXT=$((ATTEMPT + 1))
+              echo "Hosted runner not acquired. Waiting 60s then dispatching attempt $NEXT/$MAX_ATTEMPTS..."
+              sleep 60
+              gh workflow run build-ipa.yml -R "$GITHUB_REPOSITORY" --ref main -f attempt="$NEXT" -f max_attempts="$MAX_ATTEMPTS"
+            else
+              echo "Reached max_attempts ($MAX_ATTEMPTS) without acquiring an xcode-27 runner."
+              exit 1
+            fi
+          else
+            echo "Job cancellation was not a runner acquisition failure; not retrying."
+          fi
